@@ -77,6 +77,57 @@ func download(prefix string) (url string, content []byte, err error) {
 	return url, content, nil
 }
 
+// archiveVersion returns the version number in an archive URL such as
+// https://www.sqlite.org/2026/sqlite-src-3550000.zip.
+func archiveVersion(url string) string {
+	name := strings.TrimSuffix(path.Base(url), ".zip")
+	return name[strings.LastIndex(name, "-")+1:]
+}
+
+// readZipFile returns the content of name, relative to the top directory of
+// the sqlite-src zip r.
+func readZipFile(r *zip.Reader, name string) ([]byte, error) {
+	for _, zf := range r.File {
+		_, rel, ok := strings.Cut(zf.Name, "/")
+		if !ok || rel != name {
+			continue
+		}
+		zr, err := zf.Open()
+		if err != nil {
+			return nil, err
+		}
+		b, err := io.ReadAll(zr)
+		zr.Close()
+		return b, err
+	}
+	return nil, fmt.Errorf("%s not found in sqlite-src", name)
+}
+
+// buildVec1 returns ext/vec1/vec1.c from the SQLite source tree, prepared
+// for sqlite3-vec1.h, which sqlite3_opt_vec1_*.c include.
+func buildVec1(rSource *zip.Reader) ([]byte, error) {
+	version, err := readZipFile(rSource, "VERSION")
+	if err != nil {
+		return nil, err
+	}
+	vec1, err := readZipFile(rSource, "ext/vec1/vec1.c")
+	if err != nil {
+		return nil, err
+	}
+	// Build against the bundled header, or the system one with libsqlite3,
+	// like the rest of the package.
+	const include = "#include \"sqlite3.h\"\n"
+	if bytes.Count(vec1, []byte(include)) != 1 {
+		return nil, fmt.Errorf("vec1.c: expected one %q", strings.TrimSpace(include))
+	}
+	vec1 = bytes.Replace(vec1, []byte(include), []byte("#ifndef USE_LIBSQLITE3\n#include \"sqlite3-binding.h\"\n#else\n#include <sqlite3.h>\n#endif\n"), 1)
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "/* Imported from sqlite/ext/vec1/vec1.c (SQLite %s).\n", strings.TrimSpace(string(version)))
+	buf.WriteString("** Do not edit; included by sqlite3_opt_vec1_*.c. */\n")
+	buf.Write(vec1)
+	return buf.Bytes(), nil
+}
+
 func mergeFile(src string, dst string) error {
 	// Open destination
 	fdst, err := os.OpenFile(dst, os.O_APPEND|os.O_WRONLY, 0666)
@@ -124,16 +175,22 @@ func main() {
 	basedir := filepath.Dir(filepath.Dir(file))
 
 	// Download Amalgamation
-	_, amalgamation, err := download("sqlite-amalgamation-")
+	amalgamationURL, amalgamation, err := download("sqlite-amalgamation-")
 	if err != nil {
 		log.Fatalf("Failed to download: sqlite-amalgamation; %s", err)
 	}
 
 	// Download Source
-	//_, source, err := download("sqlite-src-")
-	//if err != nil {
-	//	log.Fatalf("Failed to download: sqlite-src; %s", err)
-	//}
+	sourceURL, source, err := download("sqlite-src-")
+	if err != nil {
+		log.Fatalf("Failed to download: sqlite-src; %s", err)
+	}
+
+	// Each download reads download.html again, so a release published in
+	// between could pair different versions.
+	if a, s := archiveVersion(amalgamationURL), archiveVersion(sourceURL); a == "" || a != s {
+		log.Fatalf("Archive versions differ: %s and %s", amalgamationURL, sourceURL)
+	}
 
 	// Create Amalgamation Zip Reader
 	rAmalgamation, err := zip.NewReader(bytes.NewReader(amalgamation), int64(len(amalgamation)))
@@ -142,10 +199,17 @@ func main() {
 	}
 
 	// Create Source Zip Reader
-	//rSource, err := zip.NewReader(bytes.NewReader(source), int64(len(source)))
-	//if err != nil {
-	//	log.Fatal(err)
-	//}
+	rSource, err := zip.NewReader(bytes.NewReader(source), int64(len(source)))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Prepare vec1 before replacing any file, so a source that cannot be
+	// used leaves the tree unchanged.
+	vec1, err := buildVec1(rSource)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// Extract Amalgamation
 	for _, zf := range rAmalgamation.File {
@@ -227,6 +291,13 @@ func main() {
 		}
 		fmt.Printf("Extracted: %v\n", filepath.Base(f.Name()))
 	}
+
+	// Write the vec1 extension, which is not part of the amalgamation.
+	vec1Path := filepath.Join(basedir, "sqlite3-vec1.h")
+	if err := os.WriteFile(vec1Path, vec1, 0644); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Extracted: %v\n", filepath.Base(vec1Path))
 
 	//Extract Source
 	//for _, zf := range rSource.File {

@@ -10,9 +10,14 @@ package sqlite3
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 // TestStmtCacheLRUEviction verifies that when the prepared-statement cache is
@@ -304,6 +309,130 @@ func TestStmtCacheInTransaction(t *testing.T) {
 	}
 }
 
+// TestStmtCacheForeignKeys verifies that turning the statement cache on does
+// not let a write skip a foreign key check (issue #1478). SQLite compiles
+// foreign_keys and defer_foreign_keys into a write statement at prepare time
+// and does not expire that statement when the setting later changes. With the
+// cache on, both writes below must fail the same way they do with it off, and
+// a write must not occupy a cache slot that a SELECT does.
+func TestStmtCacheForeignKeys(t *testing.T) {
+	for _, cache := range []int{0, 16} {
+		t.Run(fmt.Sprintf("defer_foreign_keys/cache=%d", cache), func(t *testing.T) {
+			c := openStmtCacheConn(t, cache)
+			mustExecConn(t, c, `PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY, p REFERENCES t(id) ON DELETE RESTRICT)`)
+			mustExecConn(t, c, `INSERT INTO t VALUES (1, NULL), (2, 1)`)
+			mustExecConn(t, c, `PRAGMA defer_foreign_keys=ON`)
+			// Prepared while defer_foreign_keys is on. Both rows go away in
+			// this statement, so the deferred check passes.
+			mustExecConn(t, c, `DELETE FROM t WHERE id >= ?`, 0)
+			mustExecConn(t, c, `INSERT INTO t VALUES (1, NULL), (2, 1)`)
+			// SQLite turns defer_foreign_keys off at commit. ON DELETE
+			// RESTRICT must refuse the same DELETE the second time.
+			_, err := c.ExecContext(context.Background(), `DELETE FROM t WHERE id >= ?`, 0)
+			if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+				t.Fatalf("cache=%d: second DELETE error = %v, want FOREIGN KEY constraint failed", cache, err)
+			}
+		})
+
+		t.Run(fmt.Sprintf("prepared_foreign_keys/cache=%d", cache), func(t *testing.T) {
+			c := openStmtCacheConn(t, cache)
+			mustExecConn(t, c, `PRAGMA foreign_keys=OFF; CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE child(pid REFERENCES p(id))`)
+			mustExecConn(t, c, `INSERT INTO child VALUES (?)`, 11)
+			// Preparing the PRAGMA turns foreign_keys on for statements
+			// prepared after it. Only stepping the PRAGMA expires statements
+			// prepared before it, so close it unstepped.
+			s, err := c.PrepareContext(context.Background(), `PRAGMA foreign_keys=ON`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.ExecContext(context.Background(), `INSERT INTO child VALUES (?)`, 22)
+			if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+				t.Fatalf("cache=%d: second INSERT error = %v, want FOREIGN KEY constraint failed", cache, err)
+			}
+		})
+	}
+
+	t.Run("writes", func(t *testing.T) {
+		d := SQLiteDriver{}
+		conn, err := d.Open(":memory:?_stmt_cache_size=8")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		c := conn.(*SQLiteConn)
+		if !c.stmtCacheEnabled {
+			t.Skip("statement cache disabled on this SQLite runtime")
+		}
+		// Set foreign_keys explicitly: the sqlite_foreign_keys build tag
+		// turns it on by default.
+		if _, err := c.Exec("PRAGMA foreign_keys=OFF; CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		prepareAndClose := func(q string) {
+			t.Helper()
+			stmt, err := c.prepareWithCache(ctx, q)
+			if err != nil {
+				t.Fatalf("prepareWithCache(%q): %v", q, err)
+			}
+			if err := stmt.Close(); err != nil {
+				t.Fatalf("Close(%q): %v", q, err)
+			}
+		}
+		const sel = "SELECT id FROM t"
+		const ins = "INSERT INTO t (id) VALUES (?)"
+		const del = "DELETE FROM t WHERE id = ?"
+
+		// Foreign keys off: writes have no foreign key checks to get
+		// wrong, so they are cached along with reads.
+		prepareAndClose(sel)
+		prepareAndClose(ins)
+		if cacheCount(c, sel) != 1 || cacheCount(c, ins) != 1 {
+			t.Fatalf("SELECT and INSERT should be cached with foreign keys off, got %#v", cacheKeys(c))
+		}
+
+		// Foreign keys on: the cached write is dropped instead of reused,
+		// and new writes are not cached. Reads still are.
+		if _, err := c.Exec("PRAGMA foreign_keys=ON", nil); err != nil {
+			t.Fatal(err)
+		}
+		prepareAndClose(ins)
+		prepareAndClose(del)
+		prepareAndClose(sel)
+		if cacheCount(c, sel) != 1 {
+			t.Fatalf("SELECT should stay cached, got %#v", cacheKeys(c))
+		}
+		if cacheCount(c, ins) != 0 || cacheCount(c, del) != 0 {
+			t.Fatalf("writes should not be cached with foreign keys on, got %#v", cacheKeys(c))
+		}
+	})
+}
+
+func openStmtCacheConn(t *testing.T, cache int) *sql.Conn {
+	t.Helper()
+	db, err := sql.Open("sqlite3", fmt.Sprintf(":memory:?_stmt_cache_size=%d", cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	c, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func mustExecConn(t *testing.T, c *sql.Conn, query string, args ...any) {
+	t.Helper()
+	if _, err := c.ExecContext(context.Background(), query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+}
+
 func cacheKeys(c *SQLiteConn) map[string]int {
 	out := make(map[string]int)
 	for _, s := range c.stmtCache {
@@ -320,4 +449,125 @@ func cacheCount(c *SQLiteConn, q string) int {
 		}
 	}
 	return n
+}
+
+// TestStmtCacheCloseReportsResetError verifies that closing a cached write
+// reports the error from the reset that ends it. Resetting an INSERT ...
+// RETURNING whose rows were not all read commits it, and in rollback journal
+// mode that commit gets SQLITE_BUSY while another connection reads. The
+// error must not be lost when the statement is finalized instead of cached.
+func TestStmtCacheCloseReportsResetError(t *testing.T) {
+	if _, n, _ := Version(); n < 3035000 {
+		t.Skip("RETURNING needs SQLite 3.35.0")
+	}
+	path := filepath.Join(t.TempDir(), "busy.db")
+	d := SQLiteDriver{}
+	open := func(dsn string) *SQLiteConn {
+		t.Helper()
+		conn, err := d.Open(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn.(*SQLiteConn)
+	}
+	w := open("file:" + path + "?_journal_mode=DELETE&_busy_timeout=0&_foreign_keys=0&_stmt_cache_size=4")
+	if !w.stmtCacheEnabled {
+		t.Skip("statement cache disabled on this SQLite runtime")
+	}
+	if _, err := w.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold a read lock from another connection.
+	r := open("file:" + path + "?_journal_mode=DELETE&_busy_timeout=0")
+	if _, err := r.Exec("BEGIN; SELECT * FROM t", nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	rows, err := r.query(ctx, "SELECT count(*) FROM t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if err := rows.Next(make([]driver.Value, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	const ins = "INSERT INTO t (id) VALUES (1), (2) RETURNING id"
+	wrows, err := w.query(ctx, ins, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wrows.Next(make([]driver.Value, 1)); err != nil {
+		t.Fatal(err)
+	}
+	err = wrows.Close()
+	if err == nil {
+		t.Fatal("Close succeeded although the commit could not get its lock")
+	}
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("Close error = %v, want SQLITE_BUSY", err)
+	}
+	if cacheCount(w, ins) != 0 {
+		t.Fatalf("a statement whose reset failed should not be cached, got %#v", cacheKeys(w))
+	}
+}
+
+func TestStmtCacheCloseCommitHookCallsConn(t *testing.T) {
+	if _, n, _ := Version(); n < 3035000 {
+		t.Skip("RETURNING needs SQLite 3.35.0")
+	}
+	d := SQLiteDriver{}
+	conn, err := d.Open("file:commithook?mode=memory&_foreign_keys=0&_stmt_cache_size=4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := conn.(*SQLiteConn)
+	if !c.stmtCacheEnabled {
+		conn.Close()
+		t.Skip("statement cache disabled on this SQLite runtime")
+	}
+	if _, err := c.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+		t.Fatal(err)
+	}
+	commits := 0
+	c.RegisterCommitHook(func() int {
+		// Closing rows below commits from inside the reset; the hook
+		// must be able to use the connection.
+		c.AutoCommit()
+		commits++
+		return 0
+	})
+
+	const ins = "INSERT INTO t (id) VALUES (1), (2) RETURNING id"
+	done := make(chan error, 1)
+	go func() {
+		rows, err := c.query(context.Background(), ins, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		if err := rows.Next(make([]driver.Value, 1)); err != nil {
+			done <- err
+			return
+		}
+		done <- rows.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		// Leave conn open: closing it would block on the deadlock too.
+		t.Fatal("Close deadlocked when the commit hook called AutoCommit")
+	}
+	defer conn.Close()
+	if commits != 1 {
+		t.Fatalf("commit hook ran %d times, want 1", commits)
+	}
+	if cacheCount(c, ins) != 1 {
+		t.Fatalf("statement should be cached, got %#v", cacheKeys(c))
+	}
 }

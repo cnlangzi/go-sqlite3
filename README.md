@@ -4,7 +4,7 @@ go-sqlite3
 [![Go Reference](https://pkg.go.dev/badge/github.com/cnlangzi/go-sqlite3.svg)](https://pkg.go.dev/github.com/cnlangzi/go-sqlite3)
 [![GitHub Actions](https://github.com/cnlangzi/go-sqlite3/workflows/Go/badge.svg)](https://github.com/cnlangzi/go-sqlite3/actions?query=workflow%3AGo)
 [![Financial Contributors on Open Collective](https://opencollective.com/mattn-go-sqlite3/all/badge.svg?label=financial+contributors)](https://opencollective.com/mattn-go-sqlite3) 
-[![codecov](https://codecov.io/gh/cnlangzi/go-sqlite3/branch/master/graph/badge.svg)](https://codecov.io/gh/cnlangzi/go-sqlite3)
+[![codecov](https://codecov.io/gh/mattn/go-sqlite3/branch/master/graph/badge.svg)](https://codecov.io/gh/mattn/go-sqlite3)
 [![Go Report Card](https://goreportcard.com/badge/github.com/cnlangzi/go-sqlite3)](https://goreportcard.com/report/github.com/cnlangzi/go-sqlite3)
 
 ## Sponsors
@@ -33,8 +33,6 @@ This package follows the official [Golang Release Policy](https://golang.org/doc
 - [go-sqlite3](#go-sqlite3)
 - [Description](#description)
     - [Overview](#overview)
-- [About this fork](#about-this-fork)
-    - [WAL hook](#wal-hook)
 - [Installation](#installation)
 - [API Reference](#api-reference)
 - [Connection String](#connection-string)
@@ -134,6 +132,7 @@ Keep in mind that:
 
 A complete example is available under [_example/wal_hook](./_example/wal_hook).
 
+
 # Installation
 
 This package can be installed with the `go get` command:
@@ -193,11 +192,11 @@ Boolean values can be one of:
 | Secure Delete | `_secure_delete` | `boolean` \| `FAST` | For more information see [PRAGMA secure_delete](https://www.sqlite.org/pragma.html#pragma_secure_delete) |
 | Shared-Cache Mode | `cache` | <ul><li>shared</li><li>private</li></ul> | Set cache mode for more information see [sqlite.org](https://www.sqlite.org/sharedcache.html) |
 | Synchronous | `_synchronous` \| `_sync` | <ul><li>0 \| OFF</li><li>1 \| NORMAL</li><li>2 \| FULL</li><li>3 \| EXTRA</li></ul> | For more information see [PRAGMA synchronous](https://www.sqlite.org/pragma.html#pragma_synchronous) |
-| Time Zone Location | `_loc` | auto | Specify location of time format. |
+| Time Zone Location | `_loc` | `auto` or a Go time zone name | Set the location of `time.Time` values read from date and time columns. |
 | Transaction Lock | `_txlock` | <ul><li>immediate</li><li>deferred</li><li>exclusive</li></ul> | Specify locking behavior for transactions. |
 | Writable Schema | `_writable_schema` | `Boolean` | When this pragma is on, the SQLITE_MASTER tables in which database can be changed using ordinary UPDATE, INSERT, and DELETE statements. Warning: misuse of this pragma can easily result in a corrupt database file. |
 | Cache Size | `_cache_size` | `int` | Maximum cache size; default is 2000K (2M). See [PRAGMA cache_size](https://sqlite.org/pragma.html#pragma_cache_size) |
-| Statement Cache Size | `_stmt_cache_size` | `int` | Maximum number of prepared statements cached per connection; default is 0 (disabled). Note that `sql.DB` is a connection pool, so each connection maintains its own independent cache. |
+| Statement Cache Size | `_stmt_cache_size` | `int` | Maximum number of prepared statements cached per connection; default is 0 (disabled). Write statements are cached only while foreign keys are off. Note that `sql.DB` is a connection pool, so each connection maintains its own independent cache. |
 
 
 ## DSN Examples
@@ -253,6 +252,7 @@ go build -tags "icu json1 fts5 secure_delete"
 | Secure Delete (FAST) | sqlite_secure_delete_fast | For more information see [PRAGMA secure_delete](https://www.sqlite.org/pragma.html#pragma_secure_delete) |
 | Tracing / Debug | sqlite_trace | Activate trace functions |
 | User Authentication | sqlite_userauth | SQLite User Authentication see [User Authentication](#user-authentication) for more information. |
+| Vector Search | sqlite_vec1 | This option adds the [vec1](https://sqlite.org/vec1) extension, a virtual table for approximate nearest neighbor search over vectors. It is built from `ext/vec1/vec1.c` in the SQLite source tree, and on amd64 an AVX2 variant is selected at runtime when the CPU supports it. See [the example](https://github.com/cnlangzi/go-sqlite3/tree/master/_example/vec1). |
 | Virtual Tables | sqlite_vtable | SQLite Virtual Tables see [SQLite Official VTABLE Documentation](https://www.sqlite.org/vtab.html) for more information, and a [full example here](https://github.com/cnlangzi/go-sqlite3/tree/master/_example/vtable) |
 | The DBSTAT Virtual Table | sqlite_dbstat | The DBSTAT virtual table is a read-only virtual table that returns information about the amount of disk space used to store the content of an SQLite database. See [SQLite Official Documentation](https://www.sqlite.org/dbstat.html) for more information. |
 
@@ -568,9 +568,17 @@ For an example, see [dinedal/go-sqlite3-extension-functions](https://github.com/
     > See: [#106](https://github.com/mattn/go-sqlite3/issues/106)
     > See also: http://www.limitlessfx.com/cross-compile-golang-app-for-windows-from-linux.html
 
-- Want to get time.Time with current locale
+- How is the time zone selected for `time.Time` values?
 
-    Use `_loc=auto` in SQLite3 filename schema like `file:foo.db?_loc=auto`.
+    The `_loc` DSN option sets the location of `time.Time` values read from
+    date and time columns. For example, `file:foo.db?_loc=auto` uses the
+    process's local time zone and `file:foo.db?_loc=UTC` uses UTC.
+
+    By default, a bound `time.Time` uses the value's existing time zone offset.
+    Pass `t.UTC()` to bind a UTC timestamp with that format. When comparing
+    timestamp text, match the format of the stored values. For example, bind
+    `t.UTC().Format(time.DateTime)` for UTC text stored by `CURRENT_TIMESTAMP`,
+    which uses a layout without an offset.
 
 - Which column declarations are converted to `time.Time`?
 
@@ -639,7 +647,7 @@ For an example, see [dinedal/go-sqlite3-extension-functions](https://github.com/
 ### Code Contributors
 
 This project exists thanks to all the people who [[contribute](CONTRIBUTING.md)].
-<a href="https://github.com/mattn/go-sqlite3/graphs/contributors"><img src="https://opencollective.com/mattn-go-sqlite3/contributors.svg?width=890&button=false" /></a>
+<a href="https://github.com/cnlangzi/go-sqlite3/graphs/contributors"><img src="https://opencollective.com/mattn-go-sqlite3/contributors.svg?width=890&button=false" /></a>
 
 ### Financial Contributors
 

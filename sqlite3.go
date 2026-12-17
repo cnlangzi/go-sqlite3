@@ -118,12 +118,48 @@ _sqlite3_column_values(sqlite3_stmt *stmt, int ncol, sqlite3_go_col *cols) {
 #include <stdint.h>
 
 static int
+_sqlite3_error_offset(sqlite3* db) {
+#if SQLITE_VERSION_NUMBER >= 3038000
+  return sqlite3_error_offset(db);
+#else
+  return -1;
+#endif
+}
+
+static int
 _sqlite3_exec(sqlite3* db, const char* pcmd, long long* rowid, long long* changes)
 {
   int rv = sqlite3_exec(db, pcmd, 0, 0, 0);
   *rowid = (long long) sqlite3_last_insert_rowid(db);
   *changes = (long long) sqlite3_changes(db);
   return rv;
+}
+
+// Reports whether foreign key enforcement is on. Errs on the side of "on" if
+// the setting cannot be read.
+static int
+_sqlite3_fkeys_enabled(sqlite3* db)
+{
+#ifdef SQLITE_DBCONFIG_ENABLE_FKEY
+  int on = 1;
+  if (sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &on) != SQLITE_OK) {
+    return 1;
+  }
+  return on;
+#else
+  return 1;
+#endif
+}
+
+// Reports whether a statement may be cached: 1 for a read-only statement,
+// 2 for a write prepared while foreign keys are off, 0 otherwise.
+static int
+_sqlite3_stmt_cacheable(sqlite3* db, sqlite3_stmt* stmt)
+{
+  if (sqlite3_stmt_readonly(stmt)) {
+    return 1;
+  }
+  return _sqlite3_fkeys_enabled(db) ? 0 : 2;
 }
 
 // Combined reset + clear_bindings in a single C call to reduce CGO crossings.
@@ -404,6 +440,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 	"unsafe"
 )
 
@@ -593,11 +630,15 @@ type SQLiteStmt struct {
 	c           *SQLiteConn
 	s           *C.sqlite3_stmt
 	t           string
+	tailOffset  int // Byte offset of t within the input SQL.
 	closed      bool
 	cls         bool // True if the statement was created by SQLiteConn.Query
 	numInput    int32
 	namedParams map[string][3]int
 	cacheKey    string
+	// cachedWrite marks a cached write statement. It was prepared while
+	// foreign keys were off and may only be reused while they still are.
+	cachedWrite bool
 	metadata    *sqliteStmtMetadata
 	// repreps is the statement's cumulative re-prepare count observed
 	// at the last eager first step; a change means SQLite re-prepared
@@ -875,6 +916,7 @@ func (c *SQLiteConn) RegisterUpdateHook(callback func(int, string, string, int64
 	}
 }
 
+
 // RegisterWalHook sets the WAL hook for a connection.
 //
 // The callback is invoked after each commit in WAL mode. The parameters are
@@ -932,6 +974,7 @@ func (c *SQLiteConn) RegisterWalHook(callback func(dbName string, nPages int) in
 	deleteHandle(c.walHookHandle)
 	c.walHookHandle = handle
 }
+
 
 // RegisterAuthorizer sets the authorizer for connection.
 //
@@ -1217,6 +1260,15 @@ func lastError(db *C.sqlite3) error {
 	}
 }
 
+func (c *SQLiteConn) lastPrepareError() error {
+	err := c.lastError()
+	if e, ok := err.(Error); ok {
+		e.sqlOffsetPlusOne = int(C._sqlite3_error_offset(c.db)) + 1
+		return e
+	}
+	return err
+}
+
 // Exec implements Execer.
 func (c *SQLiteConn) Exec(query string, args []driver.Value) (driver.Result, error) {
 	return c.exec(context.Background(), query, valueToNamedValue(args))
@@ -1228,12 +1280,13 @@ func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.Named
 		return c.execNoArgs(query)
 	}
 
+	sqlOffset := 0
 	start := 0
 	var res driver.Result
 	for {
 		s, err := c.prepareWithCache(ctx, query)
 		if err != nil {
-			return nil, err
+			return nil, offsetSQLError(err, sqlOffset)
 		}
 		if s.(*SQLiteStmt).s != nil {
 			na := s.NumInput()
@@ -1250,6 +1303,7 @@ func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.Named
 			start += na
 		}
 		tail := s.(*SQLiteStmt).t
+		sqlOffset += s.(*SQLiteStmt).tailOffset
 		s.Close()
 		if tail == "" {
 			if res == nil {
@@ -1268,6 +1322,7 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 	// Keep rowid/changes across iterations: an empty trailing statement
 	// (comment or extra ';') must not replace the previous result with 0.
 	var rowid, changes C.longlong
+	sqlOffset := 0
 	for len(query) > 0 {
 		var tail *C.char
 		var nParams C.int
@@ -1277,16 +1332,19 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 			C.free(unsafe.Pointer(pquery))
 			return nil, fmt.Errorf("not enough args to execute query: want %d got 0", nParams)
 		}
-		if tail != nil && *tail != '\000' {
-			query = strings.TrimSpace(C.GoString(tail))
-		} else {
-			query = ""
-		}
+		prepareFailed := tail == nil
+		next, consumed := sqlTail(pquery, tail)
 		C.free(unsafe.Pointer(pquery))
 		c.raiseCallbackPanic()
 		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
+			// The C helper only clears the tail on a prepare error.
+			if prepareFailed {
+				return nil, offsetSQLError(c.lastPrepareError(), sqlOffset)
+			}
 			return nil, c.lastError()
 		}
+		sqlOffset += consumed
+		query = next
 		res = &SQLiteResult{id: int64(rowid), changes: int64(changes)}
 	}
 	if res == nil {
@@ -1301,11 +1359,12 @@ func (c *SQLiteConn) Query(query string, args []driver.Value) (driver.Rows, erro
 }
 
 func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	sqlOffset := 0
 	start := 0
 	for {
 		s, err := c.prepareWithCache(ctx, query)
 		if err != nil {
-			return nil, err
+			return nil, offsetSQLError(err, sqlOffset)
 		}
 		ss := s.(*SQLiteStmt)
 		ss.cls = true
@@ -1313,6 +1372,7 @@ func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.Name
 		// when the input is empty or contains only whitespace/comments.
 		if ss.s == nil {
 			tail := ss.t
+			sqlOffset += ss.tailOffset
 			ss.Close()
 			if tail == "" {
 				return &SQLiteRows{cls: true, ctx: ctx}, nil
@@ -1336,6 +1396,7 @@ func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.Name
 		if tail == "" {
 			return rows, nil
 		}
+		sqlOffset += ss.tailOffset
 		rows.Close()
 		ss.Close()
 		query = tail
@@ -1399,7 +1460,9 @@ func (c *SQLiteConn) begin(ctx context.Context) (driver.Tx, error) {
 // go-sqlite3 adds the following query parameters to those used by SQLite:
 //
 //	_loc=XXX
-//	  Specify location of time format. It's possible to specify "auto".
+//	  Set the location of time.Time values read from date and time columns.
+//	  Use "auto" for the process's local time zone. The default format for
+//	  bound time.Time values uses the value's existing time zone offset.
 //
 //	_mutex=XXX
 //	  Specify mutex mode. XXX can be "no", "full".
@@ -1828,7 +1891,8 @@ func (d *SQLiteDriver) Open(dsn string) (driver.Conn, error) {
 		}
 
 		// _stmt_cache_size sets the maximum number of prepared statements
-		// cached per connection. Note that sql.DB is a connection pool, so
+		// cached per connection. Write statements are cached only while
+		// foreign keys are off. Note that sql.DB is a connection pool, so
 		// each connection maintains its own independent cache.
 		if val := params.Get("_stmt_cache_size"); val != "" {
 			iv, err := strconv.Atoi(val)
@@ -2205,11 +2269,6 @@ func (c *SQLiteConn) Close() error {
 	c.authorizerMu.Lock()
 	c.authorizerHandle = nil
 	c.authorizerMu.Unlock()
-	// Lock order is c.mu -> walHookMu; RegisterWalHook takes c.mu only in
-	// dbConnOpen, which releases it before walHookMu is taken.
-	c.walHookMu.Lock()
-	c.walHookHandle = nil
-	c.walHookMu.Unlock()
 	c.db = nil
 	return nil
 }
@@ -2245,6 +2304,12 @@ func (c *SQLiteConn) takeCachedStmt(query string) *SQLiteStmt {
 		copy(c.stmtCache[i:n-1], c.stmtCache[i+1:n])
 		c.stmtCache[n-1] = nil
 		c.stmtCache = c.stmtCache[:n-1]
+		if s.cachedWrite && C._sqlite3_fkeys_enabled(c.db) != 0 {
+			// Foreign keys were turned on after this write was prepared,
+			// so it has no foreign key checks compiled in.
+			finalizeCachedStmt(s)
+			return nil
+		}
 		// The stmt was marked closed by Close before being cached, and
 		// cls may have been set if Query opened it; reset both so the
 		// caller gets a stmt equivalent to a fresh Prepare.
@@ -2255,23 +2320,13 @@ func (c *SQLiteConn) takeCachedStmt(query string) *SQLiteStmt {
 	return nil
 }
 
+// putCachedStmt adds s, which the caller has already reset, to the cache.
+// The reset must happen without c.mu held: resetting a write whose rows were
+// not all read commits it, and the commit hook may call back into c.
 func (c *SQLiteConn) putCachedStmt(s *SQLiteStmt) bool {
-	if c == nil || s == nil || s.s == nil || s.cacheKey == "" {
-		return false
-	}
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	return c.putCachedStmtLocked(s)
-}
-
-func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) bool {
 	if c.db == nil {
-		return false
-	}
-	rv := C._sqlite3_reset_clear(s.s)
-	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 		return false
 	}
 	// If full, finalize the LRU entry at index 0 and shift left; the
@@ -2322,18 +2377,27 @@ func (c *SQLiteConn) prepare(ctx context.Context, query string) (driver.Stmt, er
 	var tail *C.char
 	rv := C._sqlite3_prepare_v2_internal(c.db, pquery, C.int(len(query)), &s, &tail)
 	if rv != C.SQLITE_OK {
-		return nil, c.lastError()
+		return nil, c.lastPrepareError()
 	}
-	var t string
-	if tail != nil && *tail != '\000' {
-		t = strings.TrimSpace(C.GoString(tail))
-	}
-	ss := &SQLiteStmt{c: c, s: s, t: t}
+	t, offset := sqlTail(pquery, tail)
+	ss := &SQLiteStmt{c: c, s: s, t: t, tailOffset: offset}
 	if s != nil {
 		ss.numInput = int32(C.sqlite3_bind_parameter_count(s))
 	}
 	runtime.SetFinalizer(ss, (*SQLiteStmt).Close)
 	return ss, nil
+}
+
+// sqlTail keeps the existing trim behavior without counting trailing
+// whitespace as part of the SQL consumed before the next statement.
+func sqlTail(query, tail *C.char) (string, int) {
+	if tail == nil || *tail == '\000' {
+		return "", 0
+	}
+	raw := C.GoString(tail)
+	left := strings.TrimLeftFunc(raw, unicode.IsSpace)
+	offset := int(uintptr(unsafe.Pointer(tail))-uintptr(unsafe.Pointer(query))) + len(raw) - len(left)
+	return strings.TrimSpace(left), offset
 }
 
 func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver.Stmt, error) {
@@ -2345,8 +2409,21 @@ func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver
 		return nil, err
 	}
 	ss := stmt.(*SQLiteStmt)
-	if ss.t == "" && c.stmtCacheEnabled {
-		ss.cacheKey = query
+	// SQLite compiles foreign key checks into write statements using the
+	// foreign_keys and defer_foreign_keys settings in force at prepare
+	// time, and does not expire them when defer_foreign_keys resets at the
+	// end of a transaction, or when a "PRAGMA foreign_keys" is prepared but
+	// never stepped. A cached write could then skip a foreign key check.
+	// So cache a write only while foreign keys are off: it then has no
+	// checks to get wrong, and takeCachedStmt drops it if they come on.
+	if ss.t == "" && c.stmtCacheEnabled && ss.s != nil {
+		switch C._sqlite3_stmt_cacheable(c.db, ss.s) {
+		case 1:
+			ss.cacheKey = query
+		case 2:
+			ss.cacheKey = query
+			ss.cachedWrite = true
+		}
 	}
 	return ss, nil
 }
@@ -2497,24 +2574,28 @@ func (s *SQLiteStmt) Close() error {
 		s.c = nil
 		return nil
 	}
+	if !conn.dbConnOpen() {
+		return errors.New("sqlite statement with already closed database connection")
+	}
+	var resetErr error
 	if s.cacheKey != "" {
-		conn.mu.Lock()
-		if conn.db == nil {
-			conn.mu.Unlock()
-			return errors.New("sqlite statement with already closed database connection")
-		}
-		if conn.putCachedStmtLocked(s) {
-			conn.mu.Unlock()
+		// Reset without conn.mu held: it may commit and run the commit hook.
+		rv := C._sqlite3_reset_clear(stmt)
+		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
+			// sqlite3_finalize after a failed reset returns SQLITE_OK,
+			// so report the reset's error instead.
+			resetErr = conn.lastError()
+		} else if conn.putCachedStmt(s) {
 			return nil
 		}
-		conn.mu.Unlock()
-	} else if !conn.dbConnOpen() {
-		return errors.New("sqlite statement with already closed database connection")
 	}
 	s.s = nil
 	s.c = nil
 	s.freeScratch()
 	rv := C.sqlite3_finalize(stmt)
+	if resetErr != nil {
+		return resetErr
+	}
 	if rv != C.SQLITE_OK {
 		return conn.lastError()
 	}
