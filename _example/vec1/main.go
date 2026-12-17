@@ -13,7 +13,7 @@ import (
 	"log"
 	"math"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "github.com/cnlangzi/go-sqlite3"
 )
 
 // vecBlob encodes v in vec1's native format: 32-bit little-endian floats.
